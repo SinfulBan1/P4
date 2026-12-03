@@ -5,8 +5,6 @@
 #include "nfsd.h"
 #include <stdint.h>
 
-#define MAX_WRITE_LEN ((size_t)1 << 26)   /* 64 MB cap on a single WR */
-
 void request_free(request *req)
 {
     free(req->name);
@@ -119,12 +117,13 @@ int parse_request(const char *buf, size_t len, request *req, size_t *used)
         /* field 2: data length */
         size_t end, dlen;
         if (!find_bar(buf, len, pos, &end)) return PARSE_INCOMPLETE;
-        if (!parse_uint(buf + pos, end - pos, &dlen) || dlen > MAX_WRITE_LEN)  /* overflow */
-            return PARSE_BAD;
+        if (!parse_uint(buf + pos, end - pos, &dlen))
+            return PARSE_BAD; // overflow
         pos = end + 1;
 
         /* field 3: exactly dlen bytes, then a closing bar */
-        if (len - pos < dlen + 1) return PARSE_INCOMPLETE;   /* data + bar not all here yet */
+        if (dlen > len - pos) return PARSE_INCOMPLETE;       /* data + bar not all here yet */
+        if (len - pos <= dlen) return PARSE_INCOMPLETE;      /* data + bar not all here yet */
         if (buf[pos + dlen] != '|') return PARSE_BAD;        /* bar isn't after length */
 
         req->data = malloc(dlen > 0 ? dlen : 1);             /* malloc(0) may return NULL */
