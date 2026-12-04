@@ -1,0 +1,257 @@
+CS 214 Fall 2026 - Project IV: Network file service (nfsd)
+
+AUTHORS
+-------
+  Maxwell Boyce      (NetID: mpb193)
+  Divesh Parhi   (NetID: dp1373)
+
+SUPPORTS CONCURRENT CLIENTS: YES
+  nfsd serves any number of simultaneous connections, and each connection may
+  have any number of files open at once (one thread per connection).
+
+
+BUILDING AND RUNNING
+--------------------
+  make
+  ./nfsd <port> <directory>
+
+  Example:
+    make
+    mkdir files
+    ./nfsd 15000 files
+
+  The directory must already exist.
+
+
+FILES
+-----
+  main.c      Argument parsing, listening socket, accept loop. Starts one
+              detached thread per accepted connection.
+  net.c       Per-connection thread: read buffer, send_all(), request loop,
+              cleanup on disconnect, make_error().
+  parser.c    Framing: turns the byte stream into request structs.
+  files.c     File service: per-client descriptor tables, global file-state
+              table, locking, and the handler for each request type.
+  nfsd.h      Shared header. The contract between networking (net.c,
+              parser.c) and file service (files.c).
+  AUTHOR      NetIDs only.
+
+
+DESIGN NOTES
+------------
+
+Architecture
+  The code is split into two layers with nfsd.h as the only interface.
+  The networking layer knows only about sockets and bytes; it parses bytes
+  into `request` structs and sends back `response` buffers. The file service
+  knows only about requests and files. handle_request() is the single entry
+  point between them.
+
+Concurrency model
+  main() accepts connections in a loop and creates one detached pthread per
+  connection. Detached threads reclaim their own resources, so the server
+  never needs to join them. SIGPIPE is ignored (and send() uses
+  MSG_NOSIGNAL) so a client that disconnects mid-reply cannot kill the
+  server. There is no limit on the number of simultaneous connections other
+  than what the OS allows.
+
+Message framing (net.c, parser.c)
+  TCP is a byte stream, so one read() may hold part of a message, exactly one
+  message, or several. Each connection has a growable input buffer. After
+  every read() the bytes are appended and parse_request() is called in a loop;
+  it returns one of
+    PARSE_OK          a complete valid message is at the front (it reports
+                      how many bytes it used; those are then consumed)
+    PARSE_INCOMPLETE  valid so far, need more bytes; wait for the next read()
+    PARSE_BAD         can never become valid
+  This handles fragmented messages, pipelined messages, and messages larger
+  than the buffer (the buffer doubles as needed). The parser never modifies
+  the buffer, and it allocates only after a message has been fully validated,
+  so INCOMPLETE and BAD results never leak.
+
+  WR is the one message that cannot be parsed by scanning for the next '|',
+  because its data field may itself contain '|' or newlines. The parser reads
+  the fd and length fields, then takes exactly <length> bytes as data, then
+  requires a '|' immediately after. The data is copied into the request, so
+  it stays valid after the input buffer is shifted. Length arithmetic is
+  written to avoid integer overflow.
+
+  Numeric fields (descriptors, lengths, counts) accept leading zeros.
+
+Malformed input
+  If a message is malformed (unknown type, bad mode, non-numeric field,
+  empty file name, WR whose data is not followed by '|', etc.), nfsd replies
+  ER|01| and then CLOSES the connection. Once framing is lost there is no
+  reliable way to find where the next message starts, so continuing would
+  only produce garbage. Messages that only the server should send (OK, TX,
+  ER) are also treated as malformed when received from a client.
+
+  Stray newlines count as malformed. The protocol has no separator between
+  messages, so a '\n' between messages is not skipped. (Consequence for
+  manual testing with nc: see TESTING.)
+
+File service (files.c)
+  - Each client has a list of its open files: client-chosen descriptor ->
+    real OS descriptor, mode, and file name. The OS descriptor holds the
+    current file position, so every open descriptor has its own position,
+    even if the same file is opened twice. Descriptor numbers are per
+    connection; two clients may both use descriptor 1.
+  - A global table (protected by one mutex) maps file name -> number of
+    readers and a writer flag. It is what enforces the rules:
+      * at most one writer per file,
+      * never a reader and a writer on the same file at once,
+      * any number of simultaneous readers.
+    Access that is not available is refused immediately with an ER; there is
+    no queueing.
+  - The conflict check happens BEFORE the file is opened with O_TRUNC, so a
+    refused write-open never destroys the file's contents.
+  - Opening for write creates the file (mode 0644) or truncates it.
+  - CL releases the lock. When a connection ends for ANY reason (client
+    closes, error, abrupt disconnect, malformed message, even in the middle
+    of a half-received message), the thread calls files_client_free(), which
+    closes every descriptor that client had open and releases its locks.
+    There is a single cleanup point at the end of the thread function, so no
+    exit path skips it.
+  - LI reports status from the global table (r = open for reading by anyone,
+    w = open for writing, - = not open) for each regular file in the
+    directory, in directory order.
+
+Error codes used
+  Only the codes from the specification are used; no new codes were added.
+    00  allocation failure
+    01  malformed message (sent by the parser, followed by disconnect)
+    10  OP with a descriptor the client already has open; other OS-level
+        file errors (open/read/write/close failure)
+    11  file not found (OP R on a file that does not exist)
+    12  descriptor not open (CL/RE/WR on an unknown descriptor; RE on a
+        descriptor opened for writing; WR on one opened for reading)
+    13  file is open for reading by someone (OP W refused)
+    14  file is open for writing by someone (OP R or OP W refused)
+  Note that a client's own open files count: opening a file for reading
+  while the same client already has it open for writing gets ER|14|.
+
+Known limitations / assumptions
+  - Clients are trusted; there is no authentication. File names are assumed
+    to contain no '/' or shell-special characters, as the spec allows.
+  - There is no upper bound on the length field of WR. A client that sends a
+    huge length and then stalls makes its own connection's buffer grow
+    until the length is satisfied or the client disconnects.
+  - RE allocates a buffer of the requested size before reading. An absurdly
+    large count is answered with ER|00| if the allocation fails.
+  - Lock state lives in memory only and only covers access through nfsd;
+    files changed behind nfsd's back by other programs are not tracked.
+  - The server listens on all interfaces (INADDR_ANY).
+
+
+TESTING
+-------
+
+Strategy
+  1. Built the networking half first against a stub file service that
+     answered OK| to everything, to verify framing, pipelining, and
+     disconnect cleanup in isolation (fragmented, pipelined, and malformed
+     input sent with printf | nc).
+  2. Integrated the real file service and wrote an automated test client
+     that speaks the protocol directly and checks exact replies.
+  3. Targeted the hard cases: fragmentation at every byte boundary, data
+     containing '|' and newlines, writes larger than the input buffer,
+     thousands of pipelined messages, conflicting opens from several
+     clients, lock release on abrupt disconnect (including mid-message), and
+     many concurrent clients.
+  4. Each partner tested the other's half.
+
+Manual tests
+  Start the server on an EMPTY directory:
+
+    mkdir files && ./nfsd 15000 files
+
+  IMPORTANT: use printf, not typing into nc. nc adds a '\n' after each line
+  you type, and nfsd (correctly) treats a stray '\n' between messages as
+  malformed, so the second thing you type would get ER|01| and a disconnect.
+
+  Each command below is run in a second terminal. The sleep keeps the
+  connection open long enough to receive replies. Replies are shown exactly
+  as received, with nothing between messages. (If nc does not exit by itself
+  after the output, press Ctrl-C.)
+
+  1. List an empty directory
+       (printf 'LI|'; sleep 1) | nc localhost 15000
+     Expect:  TX|0||
+
+  2. Write a file (the data contains a '|'), pipelined in one send
+       (printf 'OP|W|1|foo|WR|1|11|hello|world|CL|1|'; sleep 1) | nc localhost 15000
+     Expect:  OK|OK|OK|
+     Check:   cat files/foo   ->   hello|world
+
+  3. List
+       (printf 'LI|'; sleep 1) | nc localhost 15000
+     Expect:  TX|6|- foo
+              |
+
+  4. Read it back in pieces; position advances, then EOF
+       (printf 'OP|R|1|foo|RE|1|5|RE|1|100|RE|1|5|CL|1|'; sleep 1) | nc localhost 15000
+     Expect:  OK|TX|5|hello|TX|6||world|TX|0||OK|
+
+  5. Open a file that does not exist
+       (printf 'OP|R|1|nothere|'; sleep 1) | nc localhost 15000
+     Expect:  ER|11|
+
+  6. Close / read a descriptor that is not open
+       (printf 'CL|9|'; sleep 1) | nc localhost 15000
+       (printf 'RE|9|5|'; sleep 1) | nc localhost 15000
+     Expect:  ER|12|   (for each)
+
+  7. Reuse a descriptor that is already open
+       (printf 'OP|W|1|bar|OP|W|1|bar|'; sleep 1) | nc localhost 15000
+     Expect:  OK|ER|10|
+
+  8. Conflicts within one connection, and listing of open files
+       (printf 'OP|W|1|x|OP|R|2|x|OP|W|3|x|LI|'; sleep 1) | nc localhost 15000
+     Expect:  OK|ER|14|ER|14|TX|16|w x
+              - bar
+              - foo
+              |
+     (The order of lines in the listing may differ. The 'w' for x shows the
+     file is open for writing.)
+
+  9. Fragmented message: one OP|W|1|frag| ... WR|1|3|abc| ... CL|1| sent in
+     awkward pieces (the server must wait for the rest each time)
+       (printf 'OP|W|1|fr'; sleep 1; printf 'ag|WR|1|3|a'; sleep 1; printf 'bc|CL|1|'; sleep 1) | nc localhost 15000
+     Expect:  OK|OK|OK|   (replies arrive as each message completes)
+     Check:   cat files/frag   ->   abc
+
+ 10. Malformed messages: each must reply ER|01| and then be disconnected
+       (printf 'XX|'; sleep 1) | nc localhost 15000
+       (printf 'OP|X|1|foo|'; sleep 1) | nc localhost 15000
+       (printf 'RE|abc|5|'; sleep 1) | nc localhost 15000
+       (printf 'WR|1|3|abcd|'; sleep 1) | nc localhost 15000
+     Expect:  ER|01|   (for each; nc exits because the server hung up)
+
+ 11. Stray newline (the nc pitfall described above)
+       (printf 'LI|\n'; sleep 1) | nc localhost 15000
+     Expect:  the normal listing TX|...|   (a trailing newline with nothing
+              after it is just waiting to be parsed)
+       (printf 'LI|\nLI|\n'; sleep 1) | nc localhost 15000
+     Expect:  the listing, then ER|01| and a disconnect.
+
+ 12. Two clients, lock conflicts, and lock release on disconnect
+     Terminal A (holds foo open for writing for 30 seconds):
+       (printf 'OP|W|1|foo|'; sleep 30) | nc localhost 15000
+     Expect in A:  OK|
+     Terminal B (while A is still running):
+       (printf 'OP|R|1|foo|'; sleep 1) | nc localhost 15000
+       (printf 'OP|W|1|foo|'; sleep 1) | nc localhost 15000
+       (printf 'LI|'; sleep 1) | nc localhost 15000
+     Expect in B:  ER|14|     ER|14|     a listing containing "w foo"
+     Now press Ctrl-C in terminal A (abrupt disconnect, no CL sent), then
+     in B:
+       (printf 'OP|R|1|foo|'; sleep 1) | nc localhost 15000
+     Expect in B:  OK|   (the dead client's write lock was released)
+
+ 13. Many readers, one writer
+     Terminal A:  (printf 'OP|R|1|foo|'; sleep 30) | nc localhost 15000
+     Terminal B:  (printf 'OP|R|1|foo|'; sleep 1) | nc localhost 15000
+       Expect:  OK|      (any number of readers is fine)
+     Terminal B:  (printf 'OP|W|1|foo|'; sleep 1) | nc localhost 15000
+       Expect:  ER|13|   (file is open for reading; foo is NOT truncated,
+                          check with: cat files/foo)

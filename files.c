@@ -9,6 +9,7 @@
 #include <dirent.h>
 #include <pthread.h>
 #include <sys/stat.h>
+#include <stdint.h>
 
 #include "nfsd.h"
 
